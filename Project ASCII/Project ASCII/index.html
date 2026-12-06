@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASCII Video Player - Web Edition</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%; background: #0a0a0a; color: #ddd;
+    font-family: 'Courier New', monospace; overflow: hidden;
+  }
+  #app { display: flex; flex-direction: column; height: 100%; }
+
+  #toolbar {
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    padding: 8px 12px; background: #111;
+    border-bottom: 1px solid #222; font-size: 13px;
+  }
+  #toolbar label { display: flex; align-items: center; gap: 4px; }
+  #toolbar select, #toolbar input {
+    background: #222; color: #eee; border: 1px solid #333;
+    padding: 2px 6px; border-radius: 4px;
+  }
+  #toolbar button {
+    background: #2563eb; color: #fff; border: 0;
+    padding: 4px 10px; border-radius: 4px; cursor: pointer;
+    font-size: 13px;
+  }
+  #toolbar button:hover { background: #1d4ed8; }
+  #toolbar button.secondary { background: #374151; }
+  #toolbar button.secondary:hover { background: #4b5563; }
+
+  #stage {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    position: relative; overflow: hidden; background: #000;
+  }
+  #ascii { display: block; width: 100%; height: 100%; }
+
+  #dropzone {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    gap: 16px; padding: 24px;
+    background: rgba(10,10,10,0.95);
+    border: 2px dashed #333; border-radius: 8px; margin: 16px;
+    text-align: center; cursor: pointer;
+    transition: border-color 0.2s, background 0.2s;
+  }
+  #dropzone.hover { border-color: #2563eb; background: rgba(37,99,235,0.08); }
+  #dropzone.hidden { display: none; }
+  #dropzone h1 { font-size: 22px; color: #fff; font-weight: normal; }
+  #dropzone p { color: #888; font-size: 13px; max-width: 420px; }
+  #dropzone .icon { font-size: 56px; }
+
+  #status {
+    position: absolute; bottom: 8px; right: 12px;
+    font-size: 11px; color: #666; pointer-events: none;
+  }
+  #fps-meter { margin-left: auto; color: #888; font-size: 12px; }
+
+  video { display: none; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="toolbar">
+    <label>Mode:
+      <select id="mode">
+        <option value="halfblock" selected>Half-block Warna (Terbaik)</option>
+        <option value="ascii">ASCII Klasik (Gradasi)</option>
+      </select>
+    </label>
+    <label>Resolusi:
+      <select id="res">
+        <option value="1.2">Sangat tinggi</option>
+        <option value="1">Tinggi</option>
+        <option value="0.75" selected>Sedang</option>
+        <option value="0.5">Ringan</option>
+      </select>
+    </label>
+    <label><input type="checkbox" id="invert"> Invert</label>
+    <label><input type="checkbox" id="mute"> Mute</label>
+    <button id="btn-fullscreen" class="secondary">Fullscreen</button>
+    <button id="btn-snap" class="secondary">📸 Screenshot</button>
+    <button id="btn-new" class="secondary">📁 Ganti video</button>
+    <span id="fps-meter">FPS: –</span>
+  </div>
+
+  <div id="stage">
+    <canvas id="ascii"></canvas>
+
+    <div id="dropzone">
+      <div class="icon">🎬</div>
+      <h1>Drop video di sini</h1>
+      <p>atau klik untuk pilih file. Format: mp4, webm, mov.</p>
+      <button>Pilih File</button>
+      <input type="file" id="file-input" accept="video/*" style="display:none">
+    </div>
+
+    <div id="status">siap</div>
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const state = {
+    mode: 'halfblock',
+    resScale: 0.75,
+    invert: false,
+    muted: false,
+  };
+
+  const canvas    = document.getElementById('ascii');
+  const ctx       = canvas.getContext('2d', { alpha: false });
+  const dropzone  = document.getElementById('dropzone');
+  const fileInput = document.getElementById('file-input');
+  const statusEl  = document.getElementById('status');
+  const fpsMeter  = document.getElementById('fps-meter');
+
+  const video = document.createElement('video');
+  video.playsInline = true;
+  video.loop = true;
+  video.crossOrigin = 'anonymous';
+  video.muted = false;
+  document.body.appendChild(video);
+
+  const offscreen = document.createElement('canvas');
+  const offCtx = offscreen.getContext('2d', { willReadFrequently: true, alpha: false });
+
+  const ASCII_CHARS = ' .:-=+*#%@';
+  let charW = 8, charH = 16;
+
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.parentElement.getBoundingClientRect();
+    canvas.width  = Math.max(1, Math.floor(rect.width  * dpr));
+    canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+    canvas.style.width  = rect.width  + 'px';
+    canvas.style.height = rect.height + 'px';
+
+    const baseRows = 40;
+    charH = Math.max(6, Math.floor((canvas.height / baseRows) * state.resScale));
+    charW = Math.max(3, Math.floor(charH / 2));
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function luminance(r, g, b) {
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+
+  function renderFrame() {
+    if (video.readyState < 2 || !video.videoWidth) return;
+
+    const cols = Math.max(1, Math.floor(canvas.width  / charW));
+    const rows = Math.max(1, Math.floor(canvas.height / charH));
+
+    const isHalf = state.mode === 'halfblock';
+    const sampleW = cols;
+    const sampleH = rows * (isHalf ? 2 : 1);
+
+    const videoAR  = video.videoWidth / video.videoHeight;
+    const canvasAR = sampleW / sampleH;
+
+    let drawW, drawH, dx, dy;
+    if (videoAR > canvasAR) {
+      drawW = sampleW;
+      drawH = Math.round(sampleW / videoAR);
+      dx = 0;
+      dy = Math.floor((sampleH - drawH) / 2);
+    } else {
+      drawH = sampleH;
+      drawW = Math.round(sampleH * videoAR);
+      dx = Math.floor((sampleW - drawW) / 2);
+      dy = 0;
+    }
+
+    offscreen.width  = sampleW;
+    offscreen.height = sampleH;
+    offCtx.fillStyle = '#000';
+    offCtx.fillRect(0, 0, sampleW, sampleH);
+    offCtx.drawImage(video, dx, dy, drawW, drawH);
+
+    let data;
+    try {
+      data = offCtx.getImageData(0, 0, sampleW, sampleH).data;
+    } catch (e) {
+      return;
+    }
+
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.font = `${charH}px "Courier New", monospace`;
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const px = c;
+        const py = r * (isHalf ? 2 : 1);
+
+        const i1 = (py * sampleW + px) * 4;
+        const r1 = data[i1], g1 = data[i1 + 1], b1 = data[i1 + 2];
+
+        let ch;
+        let fg = `rgb(${r1},${g1},${b1})`;
+
+        if (isHalf && py + 1 < sampleH) {
+          const i2 = ((py + 1) * sampleW + px) * 4;
+          const r2 = data[i2], g2 = data[i2 + 1], b2 = data[i2 + 2];
+
+          const topOn = luminance(r1, g1, b1) > 110;
+          const botOn = luminance(r2, g2, b2) > 110;
+
+          if (state.invert) {
+            ch = (!topOn && !botOn) ? '█' : (topOn && !botOn) ? '▄' : (!topOn && botOn) ? '▀' : ' ';
+          } else {
+            ch = (topOn && botOn) ? '█' : (topOn && !botOn) ? '▀' : (!topOn && botOn) ? '▄' : ' ';
+          }
+
+          if (ch === ' ') continue;
+
+          if (ch === '▀') fg = `rgb(${r1},${g1},${b1})`;
+          else if (ch === '▄') fg = `rgb(${r2},${g2},${b2})`;
+          else {
+            const l1 = luminance(r1,g1,b1), l2 = luminance(r2,g2,b2);
+            fg = (l1 >= l2) ? `rgb(${r1},${g1},${b1})` : `rgb(${r2},${g2},${b2})`;
+          }
+        } else {
+          const lum = luminance(r1, g1, b1);
+          const maxIdx = ASCII_CHARS.length - 1;
+          const idx = Math.min(maxIdx, Math.max(0, Math.round((state.invert ? 255 - lum : lum) / 255 * maxIdx)));
+          ch = ASCII_CHARS[idx];
+          if (ch === ' ') continue;
+        }
+
+        ctx.fillStyle = fg;
+        ctx.fillText(ch, c * charW, r * charH);
+      }
+    }
+  }
+
+  let last = performance.now(), frames = 0, acc = 0;
+  function loop(now) {
+    const dt = now - last;
+    last = now;
+    acc += dt; frames++;
+    if (acc >= 500) {
+      fpsMeter.textContent = `FPS: ${(frames * 1000 / acc).toFixed(1)}`;
+      acc = 0; frames = 0;
+    }
+    renderFrame();
+    requestAnimationFrame(loop);
+  }
+
+  function loadVideo(file) {
+    if (!file || !file.type.startsWith('video/')) {
+      statusEl.textContent = '❌ bukan file video';
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    video.src = url;
+    video.load();
+    dropzone.classList.add('hidden');
+    statusEl.textContent = 'memuat...';
+
+    video.addEventListener('loadeddata', function onLoaded() {
+      video.removeEventListener('loadeddata', onLoaded);
+      video.muted = state.muted;
+      video.play().catch(err => statusEl.textContent = 'play error: ' + err.message);
+      statusEl.textContent = `${video.videoWidth}×${video.videoHeight} • ${(file.size/1024/1024).toFixed(1)} MB`;
+    }, { once: true });
+  }
+
+  dropzone.addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', e => {
+    if (e.target.files[0]) loadVideo(e.target.files[0]);
+  });
+  ['dragenter','dragover'].forEach(ev => {
+    dropzone.addEventListener(ev, e => { e.preventDefault(); dropzone.classList.add('hover'); });
+  });
+  ['dragleave','drop'].forEach(ev => {
+    dropzone.addEventListener(ev, e => { e.preventDefault(); dropzone.classList.remove('hover'); });
+  });
+  dropzone.addEventListener('drop', e => {
+    const f = e.dataTransfer.files[0];
+    if (f) loadVideo(f);
+  });
+
+  document.getElementById('mode').addEventListener('change', e => state.mode = e.target.value);
+  document.getElementById('res').addEventListener('change', e => {
+    state.resScale = parseFloat(e.target.value);
+    resize();
+  });
+  document.getElementById('invert').addEventListener('change', e => state.invert = e.target.checked);
+  document.getElementById('mute').addEventListener('change', e => {
+    state.muted = e.target.checked;
+    video.muted = state.muted;
+  });
+  document.getElementById('btn-fullscreen').addEventListener('click', () => {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+    else document.exitFullscreen();
+  });
+  document.getElementById('btn-snap').addEventListener('click', () => {
+    canvas.toBlob(blob => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `ascii-${Date.now()}.png`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }, 'image/png');
+  });
+  document.getElementById('btn-new').addEventListener('click', () => {
+    dropzone.classList.remove('hidden');
+    video.pause();
+  });
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
